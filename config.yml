@@ -5,6 +5,7 @@ theme:
 symbolPreset: nerd
 composer:
   shape: pi
+  tokenRate: true
 statusLine:
   preset: custom
   separator: none
@@ -24,6 +25,7 @@ statusLine:
       showStaged: false
       showUnstaged: false
       showUntracked: false
+  transparent: true
 modelRoles:
   default: magpie/group/deepseek-flash
   designer: magpie/asxs/gpt-6.1-sol
