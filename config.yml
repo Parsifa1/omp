@@ -36,7 +36,7 @@ modelRoles:
   plan: magpie/asxs/gpt-6-astra
   slow: magpie/asxs/gpt-6-astra
 secrets:
-  enabled: true
+  enabled: on
 lsp:
   diagnosticsOnEdit: true
 compaction:
@@ -100,3 +100,5 @@ security:
   enabled: true
 browser:
   webkit: false
+completion:
+  notify: off
