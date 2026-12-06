@@ -21,3 +21,4 @@
 - 生成 SVG 图表可视化时, 必须严格遵守排版规范:
   - 字体声明统一为 `font-family: "Noto Sans CJK SC", "Noto Sans", sans-serif;`, 严禁使用系统默认栈, 严禁简写为 `Noto Sans` 或 `Noto Sans SC` (避免中文字重缺失导致渲染发虚).
   - 字重标准: 标题使用 W6 (`font-weight: 600`), 正文统一使用 W4 (`font-weight: 400`), 说明/辅助注记使用 W3/W4 (`font-weight: 300` 或 `400`).
+- 当需要跨设备执行操作时，优先使用 `rex` skill.

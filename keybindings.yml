@@ -1,0 +1,4 @@
+app.live.toggle: []
+app.clear:
+  - Ctrl+C
+  - Ctrl+L
