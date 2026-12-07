@@ -1,3 +1,4 @@
+app.session.resume: Ctrl+Shift+R
 app.live.toggle: []
 app.clear:
   - Ctrl+C
