@@ -27,14 +27,14 @@ statusLine:
       showUntracked: false
   transparent: true
 modelRoles:
-  default: magpie/group/deepseek-flash
-  designer: magpie/asxs/gpt-6.1-sol
+  default: magpie/codex/gpt-6.2-sol
+  designer: magpie/codex/gpt-6.2-sol
   vision: magpie/group/deepseek-flash
-  smol: magpie/group/deepseek-flash
+  smol: magpie/group/gpt-6-luna
   commit: magpie/group/deepseek-flash
-  review: magpie/asxs/gpt-6.1-sol
-  plan: magpie/asxs/gpt-6-astra
-  slow: magpie/asxs/gpt-6-astra
+  review: magpie/codex/gpt-6.2-sol
+  plan: magpie/codex/gpt-6.2-astra
+  slow: magpie/codex/gpt-6.2-astra
 secrets:
   enabled: on
 lsp:
