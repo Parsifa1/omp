@@ -29,7 +29,8 @@ const FAILURE_RETRY_COOLDOWN_MS = 30_000;
  */
 export async function getCommentCheckerPath(): Promise<string | null> {
   if (resolvedCliPath !== null) {
-    return resolvedCliPath;
+    if (existsSync(resolvedCliPath)) return resolvedCliPath;
+    resolvedCliPath = null;
   }
 
   if (initPromise) {
@@ -104,6 +105,7 @@ export interface CheckResult {
   hasComments: boolean;
   message: string;
   error?: string;
+  timedOut?: boolean;
 }
 
 const CHECK_TIMEOUT_MS = 30_000;
@@ -129,6 +131,7 @@ export async function runCommentChecker(
 
   if (!existsSync(binaryPath)) {
     debugLog("comment-checker binary does not exist:", binaryPath);
+    if (resolvedCliPath === binaryPath) resolvedCliPath = null;
     return {
       hasComments: false,
       message: "",
@@ -143,7 +146,7 @@ export async function runCommentChecker(
   let killTimer: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    const args = [binaryPath, "check"];
+    const args = [binaryPath];
     if (customPrompt) {
       args.push("--prompt", customPrompt);
     }
@@ -182,9 +185,9 @@ export async function runCommentChecker(
       const stdoutPromise = new Response(proc.stdout).text().catch(() => "");
       const stderrPromise = new Response(proc.stderr).text().catch(() => "");
       const exitCodePromise = proc.exited.catch(() => 1);
-      proc.stdin.write(jsonInput);
       const stdinPromise = (async () => {
         try {
+          proc.stdin.write(jsonInput);
           await proc.stdin.flush();
           proc.stdin.end();
         } catch {}
@@ -198,7 +201,12 @@ export async function runCommentChecker(
       ]);
 
       if (raceResult === "timeout") {
-        return { hasComments: false, message: "", error: "comment-checker timed out after 30s" };
+        return {
+          hasComments: false,
+          message: "",
+          error: "comment-checker timed out after 30s",
+          timedOut: true,
+        };
       }
 
       const [stdout, stderr, exitCode] = raceResult;

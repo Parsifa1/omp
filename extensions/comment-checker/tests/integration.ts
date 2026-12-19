@@ -4,6 +4,7 @@
  * Integration test: simulate real tool_result events and verify comment detection
  */
 
+import { rmSync } from "fs";
 import { createCommentCheckerHook } from "../hook";
 import { getCommentCheckerPath } from "../cli";
 import type {
@@ -280,5 +281,110 @@ if (capturedResult?.content) {
   console.error("[fail] No result returned for snapshot-pruned edit");
   process.exit(1);
 }
+console.log("Test 8: Diff fallback keeps context so multiline comments parse and map");
+const contextEditEvent: ToolResultEvent = {
+  type: "tool_result",
+  toolName: "edit",
+  toolCallId: "call-8",
+  input: { input: "diff" },
+  content: [{ type: "text", text: "Updated /tmp/test_context.js" }],
+  isError: false,
+  details: {
+    path: "/tmp/test_context.js",
+    diff: " 1|/*\n-2| * old\n+2| * new comment\n 3| */",
+    firstChangedLine: 2,
+  },
+};
+
+capturedResult = await invoke(contextEditEvent);
+if (capturedResult?.content) {
+  const text = resultText(capturedResult);
+  console.log("[ok] Comment detected in diff fallback with context");
+  if (
+    hasCommentWarning(text) &&
+    text.includes("/tmp/test_context.js") &&
+    text.includes('line-number="1"')
+  ) {
+    console.log("[ok] Context preserved and line mapped\n");
+  } else {
+    console.error("[fail] Warning or mapped line missing");
+    process.exit(1);
+  }
+} else {
+  console.error("[fail] No result returned for context fallback edit");
+  process.exit(1);
+}
+
+console.log("Test 9: Partial edit error still checks applied files");
+const partialErrorEvent: ToolResultEvent = {
+  type: "tool_result",
+  toolName: "edit",
+  toolCallId: "call-9",
+  input: { input: "partial" },
+  content: [{ type: "text", text: "Edit failed for one operation" }],
+  isError: true,
+  details: {
+    rejected: "second operation rejected",
+    path: "/tmp/test_partial.py",
+    diff: "+1|# partial comment\n+2|x = 1",
+    firstChangedLine: 1,
+  },
+};
+
+capturedResult = await invoke(partialErrorEvent);
+if (capturedResult?.content) {
+  const text = resultText(capturedResult);
+  console.log("[ok] Applied file checked despite partial error");
+  if (
+    hasCommentWarning(text) &&
+    text.includes("/tmp/test_partial.py") &&
+    text.includes('line-number="1"')
+  ) {
+    console.log("[ok] Partial error warning emitted\n");
+  } else {
+    console.error("[fail] Partial error warning missing");
+    process.exit(1);
+  }
+} else {
+  console.error("[fail] No warning returned for partial edit error");
+  process.exit(1);
+}
+
+console.log("Test 10: Write uses resolvedPath and actual disk content after prefix strip");
+const diskPath = "/tmp/comment-checker-write-disk.py";
+await Bun.write(diskPath, "# new comment\nx = 1\n");
+const prefixedWriteEvent = {
+  type: "tool_result",
+  toolName: "write",
+  toolCallId: "call-10",
+  input: {
+    path: "[relative/path.py#ABCD]",
+    content: "[relative/path.py#ABCD]\n1|# new comment\n2|x = 1\n",
+  },
+  content: [{ type: "text", text: "Successfully wrote to /tmp/comment-checker-write-disk.py" }],
+  isError: false,
+  details: { resolvedPath: diskPath },
+} as unknown as ToolResultEvent;
+
+capturedResult = await invoke(prefixedWriteEvent);
+if (capturedResult?.content) {
+  const text = resultText(capturedResult);
+  console.log("[ok] Comment detected in prefixed disk write");
+  if (
+    hasCommentWarning(text) &&
+    text.includes(diskPath) &&
+    text.includes('line-number="1"')
+  ) {
+    console.log("[ok] Resolved path and disk content used\n");
+  } else {
+    console.error("[fail] Resolved path or disk content missing from warning");
+    process.exit(1);
+  }
+} else {
+  console.error("[fail] No result returned for prefixed disk write");
+  process.exit(1);
+}
+rmSync(diskPath, { force: true });
+
 console.log("========================================");
 console.log("All integration tests passed!");

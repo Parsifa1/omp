@@ -53,6 +53,36 @@ interface WriteInput {
   content?: string;
 }
 
+interface WriteDetails {
+  resolvedPath?: string;
+}
+
+const HASHLINE_HEADER_RE = /^\[(?:([^]+)#[0-9A-Fa-f]{4}|([^#]+))\]$/;
+const LOOSE_HASHLINE_HEADER_RE = /^\s*\[[^#\r\n]+#[^ \t\r\n]*\]\s*$/;
+const NUMBERED_DISPLAY_ROW_RE =
+  /^\s*(?:(?:>>>|>>)\s*)?(?:[+*-]\s*)?\d+[:|]/;
+
+function unwrapWritePath(rawPath: string): string {
+  const match = HASHLINE_HEADER_RE.exec(rawPath.trimEnd());
+  return match ? (match[1] ?? match[2] ?? rawPath) : rawPath;
+}
+
+function looksLikeCopiedDisplay(content: string): boolean {
+  const lines = content.split("\n").filter((line) => line.trim().length > 0);
+  if (lines.length === 0) return false;
+  if (LOOSE_HASHLINE_HEADER_RE.test(lines[0])) return true;
+  return lines.every((line) => NUMBERED_DISPLAY_ROW_RE.test(line));
+}
+
+async function resolveWriteContent(path: string, content: string): Promise<string> {
+  if (!looksLikeCopiedDisplay(content)) return content;
+  try {
+    return await Bun.file(path).text();
+  } catch {
+    return content;
+  }
+}
+
 /** A single file's changed content, expressed as the slice the CLI's Edit mode diffs. */
 interface TouchedFile {
   path: string;
@@ -63,13 +93,12 @@ interface TouchedFile {
 }
 
 /**
- * Split a numbered edit diff into the removed/added line slices.
- * Diff rows are `${prefix}${lineNum}|${content}` (see generateDiffString):
- * `+` rows are the post-edit additions, `-` rows the pre-edit removals,
- * ` ` context rows are dropped. Feeding both slices to the CLI's Edit mode
- * lets it report only comments new to this change, not pre-existing ones.
- * The `+` row line numbers are retained so reported line numbers can be
- * mapped back to real file lines.
+ * Split a numbered edit diff into old/new slices. `+` rows are post-edit additions
+ * (numbered in the new file), `-` rows pre-edit removals (numbered in the old
+ * file), and context rows are numbered in the old file while appearing unchanged
+ * in both. Retaining context keeps multi-line comments/docstrings parseable;
+ * every new-side row keeps its real file line number so reported line numbers
+ * can be mapped back.
  */
 function splitDiffToOldNew(diff: string): {
   oldString: string;
@@ -79,15 +108,23 @@ function splitDiffToOldNew(diff: string): {
   const oldLines: string[] = [];
   const newLines: string[] = [];
   const newLineNumbers: number[] = [];
+  let offset = 0;
   for (const line of diff.split("\n")) {
     const match = /^([+\- ])(\d+)\|(.*)$/.exec(line);
     if (!match) continue;
     const [, prefix, lineNumberText, content] = match;
+    const lineNumber = Number(lineNumberText);
     if (prefix === "+") {
       newLines.push(content);
-      newLineNumbers.push(Number(lineNumberText));
+      newLineNumbers.push(lineNumber);
+      offset++;
     } else if (prefix === "-") {
       oldLines.push(content);
+      offset--;
+    } else {
+      oldLines.push(content);
+      newLines.push(content);
+      newLineNumbers.push(lineNumber + offset);
     }
   }
   return { oldString: oldLines.join("\n"), newString: newLines.join("\n"), newLineNumbers };
@@ -146,19 +183,27 @@ function remapLineNumbers(message: string, lineNumbers: number[] | undefined): s
  * from `perFileResults`). Skips deletes and changes that add no lines.
  * Entries that have neither snapshots nor a diff are ignored.
  */
-function extractTouchedFiles(
+async function extractTouchedFiles(
   toolName: string,
   input: Record<string, unknown>,
   details: unknown,
-): TouchedFile[] {
+): Promise<TouchedFile[]> {
   const results: TouchedFile[] = [];
 
   if (toolName === "write") {
     const writeInput = input as WriteInput;
-    const { path, content } = writeInput;
-    if (typeof path === "string" && typeof content === "string" && content.length > 0) {
-      results.push({ path, oldString: "", newString: content });
+    const rawPath = writeInput.path;
+    const content = writeInput.content;
+    if (typeof rawPath !== "string" || typeof content !== "string" || content.length === 0) {
+      return results;
     }
+    const writeDetails = details as WriteDetails | undefined;
+    const path =
+      typeof writeDetails?.resolvedPath === "string" && writeDetails.resolvedPath.length > 0
+        ? writeDetails.resolvedPath
+        : unwrapWritePath(rawPath);
+    const newString = await resolveWriteContent(path, content);
+    if (newString.length > 0) results.push({ path, oldString: "", newString });
     return results;
   }
 
@@ -222,16 +267,16 @@ export function createCommentCheckerHook(api: ExtensionAPI, config?: CommentChec
       return;
     }
 
-    // Skip if tool execution failed (use structured isError, not heuristics)
-    if (event.isError) {
-      debugLog("skipping due to tool error");
+    // Failed writes have no applied content; partial edit errors still carry
+    // applied per-file diffs/snapshots under `details` and must be checked.
+    if (event.isError && toolLower === "write") {
+      debugLog("skipping failed write");
       return;
     }
 
-    // Extract files touched by this operation
-    const files = extractTouchedFiles(toolLower, event.input, event.details);
+    const files = await extractTouchedFiles(toolLower, event.input, event.details);
     if (files.length === 0) {
-      debugLog("no files to check (likely delete operation or missing details)");
+      debugLog("no checkable files (delete, failed edit, or missing details)");
       return;
     }
 
@@ -281,6 +326,7 @@ export function createCommentCheckerHook(api: ExtensionAPI, config?: CommentChec
               error: result.error,
             });
           }
+          if (result.timedOut) break;
           continue;
         }
 
