@@ -43,14 +43,17 @@ compaction:
   thresholdPercent: 80
   methodOrder:
     - remote
+    - handoff
+    - smolscan
     - snapcompact
     - soft
-  idleEnabled: false
+  idleMethodOrder:
+    - smolscan
+    - snapcompact
+    - shake
 retry:
   maxRetries: 5
 memories:
-  enabled: true
-branchSummary:
   enabled: true
 task:
   isolation:
