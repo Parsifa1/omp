@@ -9,3 +9,10 @@ providers:
       type: openai-models-list
     compat:
       foldUserAfterToolResult: false
+    modelOverrides:
+      codex/gpt-6.3-astra: &remote
+        remoteCompaction:
+          enabled: true
+          v2StreamingEnabled: true
+      codex/gpt-6.2-sol: *remote
+      group/gpt-6-luna: *remote
