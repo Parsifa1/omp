@@ -1,6 +1,5 @@
 import { createHash } from "crypto";
 import {
-  appendFileSync,
   chmodSync,
   createReadStream,
   existsSync,
@@ -9,20 +8,11 @@ import {
   renameSync,
   rmSync,
 } from "fs";
-import { homedir, tmpdir } from "os";
+import { homedir } from "os";
 import { join } from "path";
+import { createDebugLog } from "./debug";
 
-const DEBUG = process.env.COMMENT_CHECKER_DEBUG === "1";
-const debugFile = join(tmpdir(), "comment-checker-debug.log");
-
-function debugLog(...args: unknown[]) {
-  if (DEBUG) {
-    const msg = `[${new Date().toISOString()}] [comment-checker:downloader] ${
-      args.map(a => typeof a === "object" ? JSON.stringify(a, null, 2) : String(a)).join(" ")
-    }\n`;
-    appendFileSync(debugFile, msg);
-  }
-}
+const debugLog = createDebugLog("downloader");
 
 const REPO = "code-yeongyu/go-claude-code-comment-checker";
 
@@ -84,15 +74,6 @@ export function getCachedBinaryPath(): string | null {
 }
 
 /**
- * Ensure cache directory exists.
- */
-function ensureCacheDir(dir: string): void {
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
-  }
-}
-
-/**
  * Download file from URL to destination.
  */
 async function downloadFile(url: string, dest: string): Promise<void> {
@@ -100,10 +81,6 @@ async function downloadFile(url: string, dest: string): Promise<void> {
   if (!response.ok) {
     throw new Error(`Failed to download: ${response.status} ${response.statusText}`);
   }
-  if (!response.body) {
-    throw new Error("Response body is null");
-  }
-
   await Bun.write(dest, response);
 }
 
@@ -118,9 +95,11 @@ async function fetchExpectedChecksum(assetName: string, version: string): Promis
   }
   const text = await response.text();
   for (const line of text.split(/\r?\n/)) {
-    if (!line.includes(assetName)) continue;
-    const match = /([0-9a-fA-F]{64})/.exec(line);
-    if (match) return match[1].toLowerCase();
+    const [hash, rawName] = line.trim().split(/\s+/);
+    const name = rawName?.replace(/^(\.\/|\*)/, "");
+    if (name === assetName && /^[0-9a-fA-F]{64}$/.test(hash ?? "")) {
+      return hash.toLowerCase();
+    }
   }
   throw new Error(`No checksum listed for ${assetName}`);
 }
@@ -194,8 +173,9 @@ export async function downloadCommentChecker(): Promise<string | null> {
 
   let stagingDir: string | null = null;
   try {
-    ensureCacheDir(getCacheDir());
-    stagingDir = mkdtempSync(join(getCacheDir(), "comment-checker-tmp-"));
+    const cacheDir = getCacheDir();
+    mkdirSync(cacheDir, { recursive: true });
+    stagingDir = mkdtempSync(join(cacheDir, "comment-checker-tmp-"));
 
     const archivePath = join(stagingDir, assetName);
     await downloadFile(downloadUrl, archivePath);
@@ -253,12 +233,6 @@ export async function downloadCommentChecker(): Promise<string | null> {
  * First checks cache, then downloads if needed.
  * Returns the binary path or null if unavailable.
  */
-export async function ensureCommentCheckerBinary(): Promise<string | null> {
-  const cachedPath = getCachedBinaryPath();
-  if (cachedPath) {
-    debugLog("Using cached binary:", cachedPath);
-    return cachedPath;
-  }
-
+export function ensureCommentCheckerBinary(): Promise<string | null> {
   return downloadCommentChecker();
 }

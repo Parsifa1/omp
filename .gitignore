@@ -4,7 +4,7 @@ cache/
 predict/
 sessions/
 memories/
-node_modules/
+node_modules
 terminal-sessions/
 custom-session-files/
 

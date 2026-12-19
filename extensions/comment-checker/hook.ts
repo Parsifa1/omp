@@ -1,32 +1,17 @@
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ToolResultEvent, ToolResultEventResult } from "@oh-my-pi/pi-coding-agent";
 
-import { runCommentChecker, getCommentCheckerPath } from "./cli";
+import { getCommentCheckerPath, runCommentChecker } from "./cli";
+import { createDebugLog } from "./debug";
 
-import * as fs from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
-
-const DEBUG = process.env.COMMENT_CHECKER_DEBUG === "1";
-const DEBUG_FILE = join(tmpdir(), "comment-checker-debug.log");
-
-function debugLog(...args: unknown[]) {
-  if (DEBUG) {
-    const msg = `[${new Date().toISOString()}] [comment-checker:hook] ${
-      args.map((a) => (typeof a === "object" ? JSON.stringify(a, null, 2) : String(a))).join(" ")
-    }\n`;
-    fs.appendFileSync(DEBUG_FILE, msg);
-  }
-}
+const debugLog = createDebugLog("hook");
 
 export interface CommentCheckerConfig {
   custom_prompt?: string;
 }
 
-function appendToContent(
-  content: Array<TextContent | ImageContent>,
-  message: string,
-): Array<TextContent | ImageContent> {
+type ToolResultContent = ToolResultEvent["content"];
+
+function appendToContent(content: ToolResultContent, message: string): ToolResultContent {
   let lastTextIndex = -1;
   for (let i = content.length - 1; i >= 0; i--) {
     if (content[i]?.type === "text") {
@@ -35,14 +20,14 @@ function appendToContent(
     }
   }
   if (lastTextIndex >= 0) {
-    const lastText = content[lastTextIndex] as TextContent;
-    if (lastText.text) {
+    const lastText = content[lastTextIndex];
+    if (lastText?.type === "text" && lastText.text) {
       const updated = [...content];
-      updated[lastTextIndex] = { type: "text" as const, text: `${lastText.text}\n\n${message}` };
+      updated[lastTextIndex] = { type: "text", text: `${lastText.text}\n\n${message}` };
       return updated;
     }
   }
-  return [...content, { type: "text" as const, text: message }];
+  return [...content, { type: "text", text: message }];
 }
 
 /** EditToolPerFileResult shape (subset needed for extraction) */
@@ -133,6 +118,17 @@ function touchedFileFromDiff(path: string, diff: string | undefined): TouchedFil
   return { path, oldString, newString, newLineNumbers };
 }
 
+function touchedFileFromHost(
+  path: string,
+  oldText: unknown,
+  newText: unknown,
+  diff: string | undefined,
+): TouchedFile | null {
+  const fromSnapshots = touchedFileFromSnapshots(path, oldText, newText);
+  if (fromSnapshots) return fromSnapshots.newString.length > 0 ? fromSnapshots : null;
+  return touchedFileFromDiff(path, diff);
+}
+
 function remapLineNumbers(message: string, lineNumbers: number[] | undefined): string {
   if (!lineNumbers || lineNumbers.length === 0) return message;
   return message.replace(/line-number="(\d+)"/g, (match, raw: string) => {
@@ -172,18 +168,13 @@ function extractTouchedFiles(
 
     if (editDetails.perFileResults && editDetails.perFileResults.length > 0) {
       for (const fileResult of editDetails.perFileResults) {
-        const fromSnapshots = touchedFileFromSnapshots(
+        const file = touchedFileFromHost(
           fileResult.path,
           fileResult.oldText,
           fileResult.newText,
+          fileResult.diff,
         );
-        if (fromSnapshots) {
-          if (fromSnapshots.newString.length > 0) results.push(fromSnapshots);
-          continue;
-        }
-
-        const fromDiff = touchedFileFromDiff(fileResult.path, fileResult.diff);
-        if (fromDiff) results.push(fromDiff);
+        if (file) results.push(file);
       }
       return results;
     }
@@ -191,14 +182,8 @@ function extractTouchedFiles(
     const path = editDetails.path;
     if (!path) return results;
 
-    const fromSnapshots = touchedFileFromSnapshots(path, editDetails.oldText, editDetails.newText);
-    if (fromSnapshots) {
-      if (fromSnapshots.newString.length > 0) results.push(fromSnapshots);
-      return results;
-    }
-
-    const fromDiff = touchedFileFromDiff(path, editDetails.diff);
-    if (fromDiff) results.push(fromDiff);
+    const file = touchedFileFromHost(path, editDetails.oldText, editDetails.newText, editDetails.diff);
+    if (file) results.push(file);
     return results;
   }
 
@@ -209,8 +194,7 @@ export function createCommentCheckerHook(api: ExtensionAPI, config?: CommentChec
   debugLog("createCommentCheckerHook called", { config });
 
   // The host only passes the ExtensionAPI; allow prompt override through env too.
-  const customPrompt =
-    config?.custom_prompt || process.env.COMMENT_CHECKER_CUSTOM_PROMPT || undefined;
+  const customPrompt = config?.custom_prompt || process.env.COMMENT_CHECKER_CUSTOM_PROMPT || undefined;
 
   let warnedUnavailable = false;
   let warnedFailure = false;
