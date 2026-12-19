@@ -7,3 +7,5 @@ providers:
       Accept: application/json
     discovery:
       type: openai-models-list
+    compat:
+      foldUserAfterToolResult: false
