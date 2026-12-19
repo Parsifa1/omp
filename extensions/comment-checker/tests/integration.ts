@@ -5,24 +5,52 @@
  */
 
 import { createCommentCheckerHook } from "../hook";
-import type { ExtensionAPI, ToolResultEvent } from "@oh-my-pi/pi-coding-agent";
+import { getCommentCheckerPath } from "../cli";
+import type {
+  ExtensionAPI,
+  ToolResultEvent,
+  ToolResultEventResult,
+} from "@oh-my-pi/pi-coding-agent";
 
-let capturedResult: { content?: unknown } | undefined;
+const cliPath = await getCommentCheckerPath();
+if (!cliPath) {
+  console.error("[fail] comment-checker binary unavailable; cannot run integration tests");
+  process.exit(1);
+}
+
+let capturedResult: ToolResultEventResult | undefined;
+let handler:
+  | ((evt: ToolResultEvent) => Promise<ToolResultEventResult | void>)
+  | undefined;
 
 const mockAPI = {
-  on: (event: string, handler: (evt: ToolResultEvent) => Promise<unknown>) => {
+  on: (event: string, callback: (evt: ToolResultEvent) => Promise<ToolResultEventResult | void>) => {
     if (event === "tool_result") {
-      (mockAPI as any)._toolResultHandler = handler;
+      handler = callback;
     }
   },
+  logger: { warn: () => {} },
 } as unknown as ExtensionAPI;
 
 createCommentCheckerHook(mockAPI);
 
-const handler = (mockAPI as any)._toolResultHandler;
 if (!handler) {
-  console.error("[fail] No tool_result handler registered");
-  process.exit(1);
+  throw new Error("[fail] No tool_result handler registered");
+}
+
+const runHandler = handler;
+
+async function invoke(event: ToolResultEvent): Promise<ToolResultEventResult | undefined> {
+  return (await runHandler(event)) ?? undefined;
+}
+
+function resultText(result: ToolResultEventResult | undefined): string {
+  const content = result?.content as Array<{ type: string; text?: string }> | undefined;
+  return content?.find((c) => c.type === "text")?.text ?? "";
+}
+
+function hasCommentWarning(text: string): boolean {
+  return /<comment\b/.test(text);
 }
 
 console.log("Testing comment-checker integration...");
@@ -42,11 +70,10 @@ const writeEvent: ToolResultEvent = {
   details: undefined,
 };
 
-capturedResult = await handler(writeEvent);
+capturedResult = await invoke(writeEvent);
 if (capturedResult?.content) {
   console.log("[ok] Comment detected in write operation");
-  const textContent = (capturedResult.content as any[]).find((c: any) => c.type === "text");
-  if (textContent?.text?.includes("COMMENT/DOCSTRING DETECTED")) {
+  if (hasCommentWarning(resultText(capturedResult))) {
     console.log("[ok] Warning message appended correctly\n");
   } else {
     console.error("[fail] Warning message not found in result");
@@ -57,9 +84,7 @@ if (capturedResult?.content) {
   process.exit(1);
 }
 
-console.log("Test 2: Edit tool (single-file) with comment");
-// Real hashline single-file shape: details has NO path and NO newText, only a
-// numbered `diff`. Path is recovered from the `[PATH#TAG]` header in input.input.
+console.log("Test 2: Edit diff fallback maps line numbers back to the file");
 const editEvent: ToolResultEvent = {
   type: "tool_result",
   toolName: "edit",
@@ -68,20 +93,20 @@ const editEvent: ToolResultEvent = {
   content: [{ type: "text", text: "[/tmp/test.ts#EFGH]\n..." }],
   isError: false,
   details: {
+    path: "/tmp/test.ts",
     diff: " 1|const x = 1;\n+2|// added comment\n 2|const y = 2;",
     firstChangedLine: 2,
-    op: "update",
   },
 };
 
-capturedResult = await handler(editEvent);
+capturedResult = await invoke(editEvent);
 if (capturedResult?.content) {
+  const text = resultText(capturedResult);
   console.log("[ok] Comment detected in edit operation");
-  const textContent = (capturedResult.content as any[]).find((c: any) => c.type === "text");
-  if (textContent?.text?.includes("COMMENT/DOCSTRING DETECTED")) {
-    console.log("[ok] Warning message appended correctly\n");
+  if (hasCommentWarning(text) && text.includes('line-number="2"')) {
+    console.log("[ok] Warning line number mapped to actual file line\n");
   } else {
-    console.error("[fail] Warning message not found in result");
+    console.error("[fail] Warning or mapped line number missing in result");
     process.exit(1);
   }
 } else {
@@ -90,8 +115,6 @@ if (capturedResult?.content) {
 }
 
 console.log("Test 3: Edit tool changing only code, with a pre-existing comment in context");
-// The file already has `// legacy note`; this edit only changes B's value.
-// The old comment appears as a context row (` ` prefix) and must NOT be reported.
 const cleanEditEvent: ToolResultEvent = {
   type: "tool_result",
   toolName: "edit",
@@ -100,13 +123,13 @@ const cleanEditEvent: ToolResultEvent = {
   content: [{ type: "text", text: "[/tmp/test_clean.ts#IJKL]\n..." }],
   isError: false,
   details: {
+    path: "/tmp/test_clean.ts",
     diff: " 1|// legacy note\n-2|const B = 2;\n+2|const B = 99;",
     firstChangedLine: 2,
-    op: "update",
   },
 };
 
-capturedResult = await handler(cleanEditEvent);
+capturedResult = await invoke(cleanEditEvent);
 if (!capturedResult) {
   console.log("[ok] No warning for clean code (correct)\n");
 } else {
@@ -115,8 +138,6 @@ if (!capturedResult) {
 }
 
 console.log("Test 4: Multi-file edit with mixed comments");
-// Real multi-file hashline shape: each perFileResult has path + numbered diff,
-// no newText. file1 adds only code; file2 adds a `# TODO` comment.
 const multiFileEvent: ToolResultEvent = {
   type: "tool_result",
   toolName: "edit",
@@ -141,11 +162,10 @@ const multiFileEvent: ToolResultEvent = {
   },
 };
 
-capturedResult = await handler(multiFileEvent);
+capturedResult = await invoke(multiFileEvent);
 if (capturedResult?.content) {
   console.log("[ok] Comment detected in multi-file edit");
-  const textContent = (capturedResult.content as any[]).find((c: any) => c.type === "text");
-  if (textContent?.text?.includes("COMMENT/DOCSTRING DETECTED")) {
+  if (hasCommentWarning(resultText(capturedResult))) {
     console.log("[ok] Warning message appended correctly\n");
   } else {
     console.error("[fail] Warning message not found in result");
@@ -156,5 +176,109 @@ if (capturedResult?.content) {
   process.exit(1);
 }
 
+console.log("Test 5: Default sloppy edit uses full snapshots and real line numbers");
+const sloppyEvent: ToolResultEvent = {
+  type: "tool_result",
+  toolName: "edit",
+  toolCallId: "call-5",
+  input: { input: "@@:open /tmp/test_sloppy.py\n@@:find\n    pass\n@@:rep\n    # TODO: fix\n    pass" },
+  content: [{ type: "text", text: "Updated /tmp/test_sloppy.py" }],
+  isError: false,
+  details: {
+    path: "/tmp/test_sloppy.py",
+    diff: " 1|def foo():\n 2|    pass\n+3|    # TODO: fix",
+    firstChangedLine: 3,
+    op: "update",
+    oldText: "def foo():\n    pass",
+    newText: "def foo():\n    # TODO: fix\n    pass",
+  },
+};
+
+capturedResult = await invoke(sloppyEvent);
+if (capturedResult?.content) {
+  const text = resultText(capturedResult);
+  console.log("[ok] Comment detected in sloppy edit");
+  if (hasCommentWarning(text) && text.includes('line-number="2"')) {
+    console.log("[ok] Warning line number matches full snapshot content\n");
+  } else {
+    console.error("[fail] Warning or line number missing in result");
+    process.exit(1);
+  }
+} else {
+  console.error("[fail] No result returned for sloppy edit with comment");
+  process.exit(1);
+}
+
+console.log("Test 6: Warning append preserves non-text content items");
+const imageEvent: ToolResultEvent = {
+  type: "tool_result",
+  toolName: "write",
+  toolCallId: "call-6",
+  input: {
+    path: "/tmp/test_image.py",
+    content: "# image write comment\nx = 1\n",
+  },
+  content: [
+    { type: "text", text: "Wrote file" },
+    { type: "image", data: "AAAA", mimeType: "image/png" },
+  ] as unknown as ToolResultEvent["content"],
+  isError: false,
+  details: undefined,
+};
+
+capturedResult = await invoke(imageEvent);
+if (capturedResult?.content) {
+  const content = capturedResult.content as Array<{ type: string; text?: string }>;
+  console.log("[ok] Comment detected with image content present");
+  if (
+    content.length === 2 &&
+    content[0]?.type === "text" &&
+    hasCommentWarning(content[0].text ?? "") &&
+    content[1]?.type === "image"
+  ) {
+    console.log("[ok] Image content item preserved\n");
+  } else {
+    console.error("[fail] Image content item was dropped or reordered");
+    process.exit(1);
+  }
+} else {
+  console.error("[fail] No result returned for write with image content");
+  process.exit(1);
+}
+
+console.log("Test 7: Snapshot-pruned edit falls back to numbered diff with line mapping");
+const prunedSnapshotEvent: ToolResultEvent = {
+  type: "tool_result",
+  toolName: "edit",
+  toolCallId: "call-7",
+  input: { input: "@@:open /tmp/test_pruned.ts\n@@:find\nconst x = 1\n@@:rep\n// note\nconst x = 2" },
+  content: [{ type: "text", text: "Updated /tmp/test_pruned.ts" }],
+  isError: false,
+  details: {
+    path: "/tmp/test_pruned.ts",
+    diff: " 1|const x = 1\n+2|// note\n+3|const x = 2",
+    firstChangedLine: 2,
+    snapshotsPruned: true,
+  },
+};
+
+capturedResult = await invoke(prunedSnapshotEvent);
+if (capturedResult?.content) {
+  const text = resultText(capturedResult);
+  console.log("[ok] Comment detected in snapshot-pruned edit");
+  if (
+    hasCommentWarning(text) &&
+    text.includes("/tmp/test_pruned.ts") &&
+    text.includes('line-number="2"')
+  ) {
+    console.log("[ok] Diff fallback and line mapping preserved\n");
+  } else {
+    console.error("[fail] Path or warning missing in result");
+    process.exit(1);
+  }
+} else {
+  console.error("[fail] No result returned for snapshot-pruned edit");
+  process.exit(1);
+}
 console.log("========================================");
 console.log("All integration tests passed!");

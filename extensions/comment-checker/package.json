@@ -3,6 +3,10 @@
   "version": "1.0.0",
   "type": "module",
   "main": "index.ts",
+  "scripts": {
+    "test": "bun run tests/run.ts",
+    "typecheck": "tsc --noEmit"
+  },
   "omp": {
     "extensions": ["."]
   },

@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2023"],
+    "lib": ["ES2024"],
     "types": ["bun"],
     "strict": true,
     "esModuleInterop": true,
@@ -12,6 +12,6 @@
     "allowSyntheticDefaultImports": true,
     "noEmit": true
   },
-  "include": ["*.ts"],
+  "include": ["*.ts", "tests/**/*.ts", "types/**/*.d.ts"],
   "exclude": ["node_modules"]
 }

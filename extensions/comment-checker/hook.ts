@@ -23,20 +23,24 @@ export interface CommentCheckerConfig {
   custom_prompt?: string;
 }
 
-function getTextContent(content: Array<TextContent | ImageContent>): string {
-  return content
-    .filter((c): c is TextContent => c.type === "text")
-    .map((c) => c.text)
-    .join("\n");
-}
-
 function appendToContent(
   content: Array<TextContent | ImageContent>,
   message: string,
 ): Array<TextContent | ImageContent> {
-  const lastText = content.findLast((c): c is TextContent => c.type === "text");
-  if (lastText && lastText.text) {
-    return [...content.slice(0, -1), { type: "text" as const, text: `${lastText.text}\n\n${message}` }];
+  let lastTextIndex = -1;
+  for (let i = content.length - 1; i >= 0; i--) {
+    if (content[i]?.type === "text") {
+      lastTextIndex = i;
+      break;
+    }
+  }
+  if (lastTextIndex >= 0) {
+    const lastText = content[lastTextIndex] as TextContent;
+    if (lastText.text) {
+      const updated = [...content];
+      updated[lastTextIndex] = { type: "text" as const, text: `${lastText.text}\n\n${message}` };
+      return updated;
+    }
   }
   return [...content, { type: "text" as const, text: message }];
 }
@@ -45,14 +49,16 @@ function appendToContent(
 interface EditFileResult {
   path: string;
   diff?: string;
-  op?: string;
+  oldText?: string;
+  newText?: string;
 }
 
 /** EditToolDetails shape (subset needed for extraction) */
 interface EditDetails {
   path?: string;
   diff?: string;
-  op?: string;
+  oldText?: string;
+  newText?: string;
   perFileResults?: EditFileResult[];
 }
 
@@ -67,35 +73,82 @@ interface TouchedFile {
   path: string;
   oldString: string;
   newString: string;
+  /** Maps 1-based line numbers in `newString` back to real file lines (diff fallback only). */
+  newLineNumbers?: number[];
 }
 
 /**
- * Split a hashline edit diff into the removed/added line slices.
+ * Split a numbered edit diff into the removed/added line slices.
  * Diff rows are `${prefix}${lineNum}|${content}` (see generateDiffString):
  * `+` rows are the post-edit additions, `-` rows the pre-edit removals,
  * ` ` context rows are dropped. Feeding both slices to the CLI's Edit mode
  * lets it report only comments new to this change, not pre-existing ones.
+ * The `+` row line numbers are retained so reported line numbers can be
+ * mapped back to real file lines.
  */
-function splitDiffToOldNew(diff: string): { oldString: string; newString: string } {
+function splitDiffToOldNew(diff: string): {
+  oldString: string;
+  newString: string;
+  newLineNumbers: number[];
+} {
   const oldLines: string[] = [];
   const newLines: string[] = [];
+  const newLineNumbers: number[] = [];
   for (const line of diff.split("\n")) {
-    const match = /^([+\- ])\d+\|(.*)$/.exec(line);
+    const match = /^([+\- ])(\d+)\|(.*)$/.exec(line);
     if (!match) continue;
-    const [, prefix, content] = match;
-    if (prefix === "+") newLines.push(content);
-    else if (prefix === "-") oldLines.push(content);
+    const [, prefix, lineNumberText, content] = match;
+    if (prefix === "+") {
+      newLines.push(content);
+      newLineNumbers.push(Number(lineNumberText));
+    } else if (prefix === "-") {
+      oldLines.push(content);
+    }
   }
-  return { oldString: oldLines.join("\n"), newString: newLines.join("\n") };
+  return { oldString: oldLines.join("\n"), newString: newLines.join("\n"), newLineNumbers };
+}
+
+/**
+ * Prefer host-provided full snapshots (`oldText`/`newText`): the CLI then sees
+ * complete, parseable file content and real line numbers. `newText` is absent
+ * for deletes and for snapshot-pruned entries, so those fall back to the diff.
+ */
+function touchedFileFromSnapshots(
+  path: string,
+  oldText: unknown,
+  newText: unknown,
+): TouchedFile | null {
+  if (typeof newText !== "string") return null;
+  return {
+    path,
+    oldString: typeof oldText === "string" ? oldText : "",
+    newString: newText,
+  };
+}
+
+function touchedFileFromDiff(path: string, diff: string | undefined): TouchedFile | null {
+  if (!diff) return null;
+  const { oldString, newString, newLineNumbers } = splitDiffToOldNew(diff);
+  if (!newString) return null;
+  return { path, oldString, newString, newLineNumbers };
+}
+
+function remapLineNumbers(message: string, lineNumbers: number[] | undefined): string {
+  if (!lineNumbers || lineNumbers.length === 0) return message;
+  return message.replace(/line-number="(\d+)"/g, (match, raw: string) => {
+    const mapped = lineNumbers[Number(raw) - 1];
+    return mapped === undefined ? match : `line-number="${mapped}"`;
+  });
 }
 
 /**
  * Extract files touched by a write/edit operation as Edit-mode diff slices.
  * Write: full content lands in `newString` (no prior content to diff against).
- * Edit (hashline): pulls the unified `diff` from details — single-file from
- * `details.diff` (path from `details.path`, falling back to the `[PATH#TAG]`
- * header in the patch input), multi-file from `perFileResults`. Skips deletes
- * and empty diffs.
+ * Edit: uses full `oldText`/`newText` snapshots when the host provides them;
+ * when snapshots are pruned (large edits / multi-file snapshot budget), falls
+ * back to the numbered `diff` (single-file from `details.diff`, multi-file
+ * from `perFileResults`). Skips deletes and changes that add no lines.
+ * Entries that have neither snapshots nor a diff are ignored.
  */
 function extractTouchedFiles(
   toolName: string,
@@ -107,7 +160,7 @@ function extractTouchedFiles(
   if (toolName === "write") {
     const writeInput = input as WriteInput;
     const { path, content } = writeInput;
-    if (typeof path === "string" && typeof content === "string") {
+    if (typeof path === "string" && typeof content === "string" && content.length > 0) {
       results.push({ path, oldString: "", newString: content });
     }
     return results;
@@ -117,25 +170,35 @@ function extractTouchedFiles(
     const editDetails = details as EditDetails | undefined;
     if (!editDetails) return results;
 
-    // Multi-file edit: each perFileResult carries its own path + diff.
     if (editDetails.perFileResults && editDetails.perFileResults.length > 0) {
       for (const fileResult of editDetails.perFileResults) {
-        if (fileResult.op === "delete" || !fileResult.diff) continue;
-        const { oldString, newString } = splitDiffToOldNew(fileResult.diff);
-        results.push({ path: fileResult.path, oldString, newString });
+        const fromSnapshots = touchedFileFromSnapshots(
+          fileResult.path,
+          fileResult.oldText,
+          fileResult.newText,
+        );
+        if (fromSnapshots) {
+          if (fromSnapshots.newString.length > 0) results.push(fromSnapshots);
+          continue;
+        }
+
+        const fromDiff = touchedFileFromDiff(fileResult.path, fileResult.diff);
+        if (fromDiff) results.push(fromDiff);
       }
       return results;
     }
 
-    // Single-file edit: details omits the path in hashline mode, so recover it
-    // from the first `[PATH#TAG]` header in the patch input.
-    if (editDetails.op === "delete" || !editDetails.diff) return results;
-    const inputText = typeof input.input === "string" ? input.input : "";
-    const headerMatch = /^\[(.+)#[0-9A-Fa-f]{4}\]$/m.exec(inputText);
-    const path = editDetails.path ?? headerMatch?.[1];
+    const path = editDetails.path;
     if (!path) return results;
-    const { oldString, newString } = splitDiffToOldNew(editDetails.diff);
-    results.push({ path, oldString, newString });
+
+    const fromSnapshots = touchedFileFromSnapshots(path, editDetails.oldText, editDetails.newText);
+    if (fromSnapshots) {
+      if (fromSnapshots.newString.length > 0) results.push(fromSnapshots);
+      return results;
+    }
+
+    const fromDiff = touchedFileFromDiff(path, editDetails.diff);
+    if (fromDiff) results.push(fromDiff);
     return results;
   }
 
@@ -144,6 +207,21 @@ function extractTouchedFiles(
 
 export function createCommentCheckerHook(api: ExtensionAPI, config?: CommentCheckerConfig) {
   debugLog("createCommentCheckerHook called", { config });
+
+  // The host only passes the ExtensionAPI; allow prompt override through env too.
+  const customPrompt =
+    config?.custom_prompt || process.env.COMMENT_CHECKER_CUSTOM_PROMPT || undefined;
+
+  let warnedUnavailable = false;
+  let warnedFailure = false;
+  const warn = (message: string, context?: Record<string, unknown>) => {
+    debugLog(message, context);
+    try {
+      api.logger?.warn?.(message, context);
+    } catch (err) {
+      debugLog("logger failed:", err);
+    }
+  };
 
   // Trigger background CLI initialization (download if needed)
   void getCommentCheckerPath();
@@ -178,6 +256,12 @@ export function createCommentCheckerHook(api: ExtensionAPI, config?: CommentChec
     // Get CLI path (may trigger lazy download on first call)
     const cliPath = await getCommentCheckerPath();
     if (!cliPath) {
+      if (!warnedUnavailable) {
+        warnedUnavailable = true;
+        warn(
+          "comment-checker binary unavailable; comment checks are disabled (set COMMENT_CHECKER_DEBUG=1 for details)",
+        );
+      }
       debugLog("CLI not available, skipping comment check");
       return;
     }
@@ -190,15 +274,11 @@ export function createCommentCheckerHook(api: ExtensionAPI, config?: CommentChec
       try {
         const result = await runCommentChecker(
           {
-            session_id: "default-session",
-            // Both write and edit feed the CLI's Edit mode: old_string/new_string
-            // are the pre/post slices of the change, so the CLI reports only
-            // comments introduced by this operation. For write, oldString is
-            // empty, so every comment in the new content counts as new.
+            // Write and edit both feed the CLI's Edit mode: old_string/new_string
+            // are the pre/post content, so the CLI reports only comments new to
+            // this operation. For write, oldString is empty, so every comment in
+            // the new content counts as new.
             tool_name: "Edit",
-            transcript_path: "",
-            cwd: process.cwd(),
-            hook_event_name: "PostToolUse",
             tool_input: {
               file_path: file.path,
               old_string: file.oldString,
@@ -206,15 +286,32 @@ export function createCommentCheckerHook(api: ExtensionAPI, config?: CommentChec
             },
           },
           cliPath,
-          config?.custom_prompt,
+          customPrompt,
         );
+
+        if (result.error) {
+          debugLog(`comment check error for ${file.path}:`, result.error);
+          if (!warnedFailure) {
+            warnedFailure = true;
+            warn("comment-checker failed; continuing without comment checks for this result", {
+              error: result.error,
+            });
+          }
+          continue;
+        }
 
         if (result.hasComments && result.message) {
           debugLog(`comments detected in ${file.path}`);
-          warnings.push(result.message);
+          warnings.push(remapLineNumbers(result.message, file.newLineNumbers));
         }
       } catch (err) {
         debugLog(`comment check failed for ${file.path}:`, err);
+        if (!warnedFailure) {
+          warnedFailure = true;
+          warn("comment-checker failed; continuing without comment checks for this result", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         // Continue checking other files even if one fails
       }
     }
