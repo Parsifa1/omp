@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ToolResultEvent, ToolResultEventResult } from "@oh-my-pi/pi-coding-agent";
 
-import { getCommentCheckerPath, runCommentChecker } from "./cli";
+import { type CheckResult, getCommentCheckerPath, runCommentChecker } from "./cli";
 import { createDebugLog } from "./debug";
 
 const debugLog = createDebugLog("hook");
@@ -47,17 +47,14 @@ interface EditDetails {
   perFileResults?: EditFileResult[];
 }
 
-/** WriteToolInput shape (subset) */
-interface WriteInput {
-  path?: string;
-  content?: string;
-}
-
 interface WriteDetails {
   resolvedPath?: string;
 }
 
 const HASHLINE_HEADER_RE = /^\[(?:([^]+)#[0-9A-Fa-f]{4}|([^#]+))\]$/;
+const ARCHIVE_EXTENSIONS = "(?:zip|jar|war|ear|apk|whl|ipa|xpi|vsix|nupkg|cbz|tar(?:\\.(?:gz|zst))?|tgz|tzst|asar)";
+const ARCHIVE_SUFFIX = new RegExp(`\\.${ARCHIVE_EXTENSIONS}$`, "i");
+const ARCHIVE_MEMBER = new RegExp(`\\.${ARCHIVE_EXTENSIONS}:(.+)$`, "i");
 const LOOSE_HASHLINE_HEADER_RE = /^\s*\[[^#\r\n]+#[^ \t\r\n]*\]\s*$/;
 const NUMBERED_DISPLAY_ROW_RE =
   /^\s*(?:(?:>>>|>>)\s*)?(?:[+*-]\s*)?\d+[:|]/;
@@ -90,6 +87,8 @@ interface TouchedFile {
   newString: string;
   /** Maps 1-based line numbers in `newString` back to real file lines (diff fallback only). */
   newLineNumbers?: number[];
+  /** Maps new slice rows to unchanged old slice rows (undefined for additions). */
+  oldContextLines?: (number | undefined)[];
 }
 
 /**
@@ -104,10 +103,12 @@ function splitDiffToOldNew(diff: string): {
   oldString: string;
   newString: string;
   newLineNumbers: number[];
+  oldContextLines: (number | undefined)[];
 } {
   const oldLines: string[] = [];
   const newLines: string[] = [];
   const newLineNumbers: number[] = [];
+  const oldContextLines: (number | undefined)[] = [];
   let offset = 0;
   for (const line of diff.split("\n")) {
     const match = /^([+\- ])(\d+)\|(.*)$/.exec(line);
@@ -117,6 +118,7 @@ function splitDiffToOldNew(diff: string): {
     if (prefix === "+") {
       newLines.push(content);
       newLineNumbers.push(lineNumber);
+      oldContextLines.push(undefined);
       offset++;
     } else if (prefix === "-") {
       oldLines.push(content);
@@ -125,9 +127,15 @@ function splitDiffToOldNew(diff: string): {
       oldLines.push(content);
       newLines.push(content);
       newLineNumbers.push(lineNumber + offset);
+      oldContextLines.push(oldLines.length);
     }
   }
-  return { oldString: oldLines.join("\n"), newString: newLines.join("\n"), newLineNumbers };
+  return {
+    oldString: oldLines.join("\n"),
+    newString: newLines.join("\n"),
+    newLineNumbers,
+    oldContextLines,
+  };
 }
 
 /**
@@ -150,9 +158,9 @@ function touchedFileFromSnapshots(
 
 function touchedFileFromDiff(path: string, diff: string | undefined): TouchedFile | null {
   if (!diff) return null;
-  const { oldString, newString, newLineNumbers } = splitDiffToOldNew(diff);
-  if (!newString) return null;
-  return { path, oldString, newString, newLineNumbers };
+  const slices = splitDiffToOldNew(diff);
+  if (!slices.newString) return null;
+  return { path, ...slices };
 }
 
 function touchedFileFromHost(
@@ -166,11 +174,112 @@ function touchedFileFromHost(
   return touchedFileFromDiff(path, diff);
 }
 
+interface DetectedComment {
+  line: number;
+  text: string;
+  normalized: string;
+}
+
+function parseComments(message: string): DetectedComment[] {
+  return Array.from(
+    message.matchAll(/^\t<comment line-number="(\d+)">([\s\S]*?)<\/comment>\n(?=\t<comment line-number="|<\/comments>)/gm),
+    ([, line, text]) => ({ line: Number(line), text, normalized: text.trim().toLowerCase() }),
+  );
+}
+
+function formatComments(path: string, comments: DetectedComment[]): string {
+  const rows = comments.map(({ line, text }) => `\t<comment line-number="${line}">${text}</comment>`);
+  return `<comments file="${path}">\n${rows.join("\n")}\n</comments>\n`;
+}
+
+function addedComments(
+  oldComments: DetectedComment[],
+  newComments: DetectedComment[],
+  oldContextLines: (number | undefined)[],
+): DetectedComment[] {
+  const oldByPosition = new Map<string, number>();
+  const remaining = new Map<string, number>();
+  for (const { line, normalized } of oldComments) {
+    const key = `${line}:${normalized}`;
+    oldByPosition.set(key, (oldByPosition.get(key) ?? 0) + 1);
+    remaining.set(normalized, (remaining.get(normalized) ?? 0) + 1);
+  }
+
+  // Consume unchanged occurrences before matching moved or replaced comments by text.
+  const unmatched = newComments.filter(({ line, normalized }) => {
+    const oldLine = oldContextLines[line - 1];
+    if (oldLine === undefined) return true;
+    const key = `${oldLine}:${normalized}`;
+    const count = oldByPosition.get(key) ?? 0;
+    if (count === 0) return true;
+    oldByPosition.set(key, count - 1);
+    remaining.set(normalized, (remaining.get(normalized) ?? 0) - 1);
+    return false;
+  });
+  return unmatched.filter(({ normalized }) => {
+    const count = remaining.get(normalized) ?? 0;
+    if (count === 0) return true;
+    remaining.set(normalized, count - 1);
+    return false;
+  });
+}
+
+async function checkTouchedFile(
+  file: TouchedFile,
+  cliPath: string,
+  customPrompt: string | undefined,
+): Promise<CheckResult> {
+  const result = await runCommentChecker({
+    tool_name: "Edit",
+    tool_input: {
+      file_path: file.path,
+      old_string: file.oldString,
+      new_string: file.newString,
+    },
+  }, cliPath, customPrompt);
+
+  if (result.error || !file.oldContextLines?.some((line) => line !== undefined)) return result;
+
+  // The pinned CLI's Edit mode compares a set of normalized comment texts.
+  // Query occurrences separately to recover duplicates hidden by retained context.
+  const scan = (content: string) => runCommentChecker({
+    tool_name: "Write",
+    tool_input: { file_path: file.path, content },
+  }, cliPath, "{{comments}}");
+  const oldResult = await scan(file.oldString);
+  if (oldResult.error) return { ...result, error: oldResult.error, timedOut: oldResult.timedOut };
+  if (!oldResult.hasComments) return result;
+  const newResult = await scan(file.newString);
+  if (newResult.error) return { ...result, error: newResult.error, timedOut: newResult.timedOut };
+  if (!newResult.hasComments) return result;
+
+  const oldComments = parseComments(oldResult.message);
+  const newComments = parseComments(newResult.message);
+  if (oldComments.length === 0 || newComments.length === 0) {
+    return { ...result, error: "comment-checker returned an unreadable comment list" };
+  }
+  const added = addedComments(oldComments, newComments, file.oldContextLines);
+  const oldTexts = new Set(oldComments.map(({ normalized }) => normalized));
+  const duplicates = added.filter(({ normalized }) => oldTexts.has(normalized));
+  if (duplicates.length === 0) return result;
+
+  if (customPrompt) {
+    const comments = formatComments(file.path, added);
+    return { hasComments: true, message: customPrompt.replaceAll("{{comments}}", () => comments) };
+  }
+  const comments = formatComments(file.path, duplicates);
+  const guidance = "Your recent changes added another occurrence of an existing comment or docstring. Remove unnecessary comments and explain why each necessary comment must remain.";
+  const message = result.hasComments
+    ? `${result.message}\n${guidance}\n\n${comments}`
+    : `COMMENT/DOCSTRING DETECTED - IMMEDIATE ACTION REQUIRED\n\n${guidance}\n\n${comments}`;
+  return { hasComments: true, message };
+}
+
 function remapLineNumbers(message: string, lineNumbers: number[] | undefined): string {
   if (!lineNumbers || lineNumbers.length === 0) return message;
-  return message.replace(/line-number="(\d+)"/g, (match, raw: string) => {
+  return message.replace(/^(\t<comment line-number=")(\d+)"/gm, (match, prefix: string, raw: string) => {
     const mapped = lineNumbers[Number(raw) - 1];
-    return mapped === undefined ? match : `line-number="${mapped}"`;
+    return mapped === undefined ? match : `${prefix}${mapped}"`;
   });
 }
 
@@ -184,54 +293,55 @@ function remapLineNumbers(message: string, lineNumbers: number[] | undefined): s
  * Entries that have neither snapshots nor a diff are ignored.
  */
 async function extractTouchedFiles(
-  toolName: string,
+  toolName: "write" | "edit",
   input: Record<string, unknown>,
   details: unknown,
 ): Promise<TouchedFile[]> {
   const results: TouchedFile[] = [];
 
   if (toolName === "write") {
-    const writeInput = input as WriteInput;
-    const rawPath = writeInput.path;
-    const content = writeInput.content;
+    const { path: rawPath, content } = input;
     if (typeof rawPath !== "string" || typeof content !== "string" || content.length === 0) {
       return results;
     }
     const writeDetails = details as WriteDetails | undefined;
-    const path =
-      typeof writeDetails?.resolvedPath === "string" && writeDetails.resolvedPath.length > 0
-        ? writeDetails.resolvedPath
-        : unwrapWritePath(rawPath);
+    const targetPath = unwrapWritePath(rawPath);
+    const resolvedPath = writeDetails?.resolvedPath;
+    const archiveMember = ARCHIVE_MEMBER.exec(targetPath);
+    if (archiveMember && (!resolvedPath || ARCHIVE_SUFFIX.test(resolvedPath))) {
+      const member = archiveMember[1].replaceAll("\\", "/");
+      const container = targetPath.slice(0, -archiveMember[1].length);
+      // The CLI uses the basename for extensionless files such as Dockerfile.
+      const path = container + (/[/.]/.test(member) ? member : `/${member}`);
+      return [{ path, oldString: "", newString: content }];
+    }
+    const path = resolvedPath || targetPath;
     const newString = await resolveWriteContent(path, content);
     if (newString.length > 0) results.push({ path, oldString: "", newString });
     return results;
   }
 
-  if (toolName === "edit") {
-    const editDetails = details as EditDetails | undefined;
-    if (!editDetails) return results;
+  const editDetails = details as EditDetails | undefined;
+  if (!editDetails) return results;
 
-    if (editDetails.perFileResults && editDetails.perFileResults.length > 0) {
-      for (const fileResult of editDetails.perFileResults) {
-        const file = touchedFileFromHost(
-          fileResult.path,
-          fileResult.oldText,
-          fileResult.newText,
-          fileResult.diff,
-        );
-        if (file) results.push(file);
-      }
-      return results;
+  if (editDetails.perFileResults && editDetails.perFileResults.length > 0) {
+    for (const fileResult of editDetails.perFileResults) {
+      const file = touchedFileFromHost(
+        fileResult.path,
+        fileResult.oldText,
+        fileResult.newText,
+        fileResult.diff,
+      );
+      if (file) results.push(file);
     }
-
-    const path = editDetails.path;
-    if (!path) return results;
-
-    const file = touchedFileFromHost(path, editDetails.oldText, editDetails.newText, editDetails.diff);
-    if (file) results.push(file);
     return results;
   }
 
+  const path = editDetails.path;
+  if (!path) return results;
+
+  const file = touchedFileFromHost(path, editDetails.oldText, editDetails.newText, editDetails.diff);
+  if (file) results.push(file);
   return results;
 }
 
@@ -301,22 +411,11 @@ export function createCommentCheckerHook(api: ExtensionAPI, config?: CommentChec
     const warnings: string[] = [];
     for (const file of files) {
       try {
-        const result = await runCommentChecker(
-          {
-            // Write and edit both feed the CLI's Edit mode: old_string/new_string
-            // are the pre/post content, so the CLI reports only comments new to
-            // this operation. For write, oldString is empty, so every comment in
-            // the new content counts as new.
-            tool_name: "Edit",
-            tool_input: {
-              file_path: file.path,
-              old_string: file.oldString,
-              new_string: file.newString,
-            },
-          },
-          cliPath,
-          customPrompt,
-        );
+        const result = await checkTouchedFile(file, cliPath, customPrompt);
+        if (result.hasComments && result.message) {
+          debugLog(`comments detected in ${file.path}`);
+          warnings.push(remapLineNumbers(result.message, file.newLineNumbers));
+        }
 
         if (result.error) {
           debugLog(`comment check error for ${file.path}:`, result.error);
@@ -327,12 +426,6 @@ export function createCommentCheckerHook(api: ExtensionAPI, config?: CommentChec
             });
           }
           if (result.timedOut) break;
-          continue;
-        }
-
-        if (result.hasComments && result.message) {
-          debugLog(`comments detected in ${file.path}`);
-          warnings.push(remapLineNumbers(result.message, file.newLineNumbers));
         }
       } catch (err) {
         debugLog(`comment check failed for ${file.path}:`, err);

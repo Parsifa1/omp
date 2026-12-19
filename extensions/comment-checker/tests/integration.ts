@@ -4,7 +4,10 @@
  * Integration test: simulate real tool_result events and verify comment detection
  */
 
-import { rmSync } from "fs";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { createCommentCheckerHook } from "../hook";
 import { getCommentCheckerPath } from "../cli";
 import type {
@@ -351,40 +354,132 @@ if (capturedResult?.content) {
 }
 
 console.log("Test 10: Write uses resolvedPath and actual disk content after prefix strip");
-const diskPath = "/tmp/comment-checker-write-disk.py";
-await Bun.write(diskPath, "# new comment\nx = 1\n");
-const prefixedWriteEvent = {
-  type: "tool_result",
-  toolName: "write",
-  toolCallId: "call-10",
-  input: {
-    path: "[relative/path.py#ABCD]",
-    content: "[relative/path.py#ABCD]\n1|# new comment\n2|x = 1\n",
-  },
-  content: [{ type: "text", text: "Successfully wrote to /tmp/comment-checker-write-disk.py" }],
-  isError: false,
-  details: { resolvedPath: diskPath },
-} as unknown as ToolResultEvent;
+const diskDir = mkdtempSync(join(tmpdir(), "comment-checker-write-"));
+try {
+  const diskPath = join(diskDir, "test.py");
+  await Bun.write(diskPath, "# new comment\nx = 1\n");
+  const prefixedWriteEvent = {
+    type: "tool_result",
+    toolName: "write",
+    toolCallId: "call-10",
+    input: {
+      path: "[relative/path.py#ABCD]",
+      content: "[relative/path.py#ABCD]\n1|# new comment\n2|x = 1\n",
+    },
+    content: [{ type: "text", text: `Successfully wrote to ${diskPath}` }],
+    isError: false,
+    details: { resolvedPath: diskPath },
+  } as unknown as ToolResultEvent;
 
-capturedResult = await invoke(prefixedWriteEvent);
-if (capturedResult?.content) {
-  const text = resultText(capturedResult);
-  console.log("[ok] Comment detected in prefixed disk write");
-  if (
-    hasCommentWarning(text) &&
-    text.includes(diskPath) &&
-    text.includes('line-number="1"')
-  ) {
-    console.log("[ok] Resolved path and disk content used\n");
-  } else {
-    console.error("[fail] Resolved path or disk content missing from warning");
-    process.exit(1);
-  }
-} else {
-  console.error("[fail] No result returned for prefixed disk write");
-  process.exit(1);
+  const text = resultText(await invoke(prefixedWriteEvent));
+  assert.ok(hasCommentWarning(text) && text.includes(diskPath) && text.includes('line-number="1"'));
+  console.log("[ok] Resolved path and disk content used\n");
+} finally {
+  rmSync(diskDir, { recursive: true, force: true });
 }
-rmSync(diskPath, { force: true });
+
+console.log("Test 11: Archive writes check member content and language");
+for (const archivePath of ["assets.zip", "assets.tar.gz", "app.jar"]) {
+  const memberPath = `${archivePath}:src/main.py`;
+  const archiveEvent = {
+    ...writeEvent,
+    toolCallId: "call-11",
+    input: { path: `[${memberPath}#ABCD]`, content: "# archive comment\nx = 1\n" },
+    details: { resolvedPath: `/tmp/${archivePath}` },
+  } as unknown as ToolResultEvent;
+  const text = resultText(await invoke(archiveEvent));
+  assert.ok(hasCommentWarning(text) && text.includes(memberPath) && text.includes('line-number="1"'));
+}
+const dockerEvent = {
+  ...writeEvent,
+  toolCallId: "call-11-docker",
+  input: { path: "assets.zip:Dockerfile", content: "# archive comment\nFROM alpine\n" },
+  details: { resolvedPath: "/tmp/assets.zip" },
+} as unknown as ToolResultEvent;
+const dockerText = resultText(await invoke(dockerEvent));
+assert.ok(hasCommentWarning(dockerText) && dockerText.includes("assets.zip:/Dockerfile"));
+console.log("[ok] Archive member warnings preserve the resource path\n");
+
+console.log("Test 12: Diff fallback detects repeated comments on added lines only");
+const duplicateEvent: ToolResultEvent = {
+  ...editEvent,
+  toolCallId: "call-12",
+  details: {
+    path: "/tmp/test_duplicate.ts",
+    diff: " 10|// Initialize state\n+11|// Initialize state\n 11|const x = 1;\n+13|// New note",
+    snapshotsPruned: true,
+  },
+};
+const duplicateText = resultText(await invoke(duplicateEvent));
+assert.ok(duplicateText.includes('<comment line-number="11">// Initialize state</comment>'));
+assert.ok(duplicateText.includes('<comment line-number="13">// New note</comment>'));
+assert.ok(!duplicateText.includes('<comment line-number="10">'));
+console.log("[ok] Repeated and distinct new comments both reported\n");
+const precedingDuplicateEvent: ToolResultEvent = {
+  ...duplicateEvent,
+  toolCallId: "call-12-before",
+  details: {
+    path: "/tmp/test_duplicate_before.ts",
+    diff: "+10|// Initialize state\n 10|// Initialize state\n 11|const x = 1;",
+    snapshotsPruned: true,
+  },
+};
+const precedingText = resultText(await invoke(precedingDuplicateEvent));
+assert.ok(precedingText.includes('<comment line-number="10">// Initialize state</comment>'));
+assert.ok(!precedingText.includes('<comment line-number="11">'));
+
+const stringDuplicateEvent: ToolResultEvent = {
+  ...duplicateEvent,
+  toolCallId: "call-12-string",
+  details: {
+    path: "/tmp/test_duplicate_string.ts",
+    diff: " 1|// Initialize state\n 2|const message = `\n+3|// Initialize state\n 3|`;",
+    snapshotsPruned: true,
+  },
+};
+assert.equal(await invoke(stringDuplicateEvent), undefined);
+
+console.log("Test 13: Moving a repeated comment does not introduce a new occurrence");
+const movedCommentEvent: ToolResultEvent = {
+  ...duplicateEvent,
+  toolCallId: "call-13",
+  details: {
+    path: "/tmp/test_moved.ts",
+    diff: " 10|// Initialize state\n-11|// Initialize state\n 12|const x = 1;\n+12|// Initialize state",
+    snapshotsPruned: true,
+  },
+};
+assert.equal(await invoke(movedCommentEvent), undefined);
+console.log("[ok] Unchanged and moved occurrences ignored\n");
+
+console.log("Test 14: A duplicated multiline comment retains its syntax context");
+const duplicateBlockEvent: ToolResultEvent = {
+  ...duplicateEvent,
+  toolCallId: "call-14",
+  details: {
+    path: "/tmp/test_duplicate_block.js",
+    diff: " 5|/*\n 6| * Existing block\n 7| */\n+8|/*\n+9| * Existing block\n+10| */\n 8|const x = 1;",
+    snapshotsPruned: true,
+  },
+};
+const blockText = resultText(await invoke(duplicateBlockEvent));
+assert.ok(blockText.includes('<comment line-number="8">/*\n * Existing block\n */</comment>'));
+assert.ok(!blockText.includes('<comment line-number="5">'));
+console.log("[ok] Repeated multiline comment correctly mapped\n");
+
+console.log("Test 15: Repeated comments respect the configured custom prompt");
+createCommentCheckerHook(mockAPI, { custom_prompt: "Custom review\n{{comments}}" });
+assert.ok(handler);
+const customResult = resultText((await handler(duplicateEvent)) ?? undefined);
+assert.equal(customResult.split("Custom review").length, 2);
+assert.ok(customResult.includes('<comment line-number="11">// Initialize state</comment>'));
+assert.ok(customResult.includes('<comment line-number="13">// New note</comment>'));
+assert.ok(!customResult.includes('<comment line-number="10">'));
+console.log("[ok] Single custom warning contains both new occurrences\n");
+createCommentCheckerHook(mockAPI, { custom_prompt: "Review the newly added comments." });
+assert.ok(handler);
+const promptOnlyText = resultText((await handler(duplicateEvent)) ?? undefined);
+assert.equal(promptOnlyText.split("Review the newly added comments.").length, 2);
 
 console.log("========================================");
 console.log("All integration tests passed!");

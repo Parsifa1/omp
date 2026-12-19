@@ -1,20 +1,9 @@
 import { spawn } from "bun";
 import { existsSync } from "fs";
 import { createDebugLog } from "./debug";
-import { ensureCommentCheckerBinary, getCachedBinaryPath } from "./downloader";
+import { ensureCommentCheckerBinary } from "./downloader";
 
 const debugLog = createDebugLog("cli");
-
-function findCommentCheckerPathSync(): string | null {
-  const cachedPath = getCachedBinaryPath();
-  if (cachedPath) {
-    debugLog("found binary in cache:", cachedPath);
-    return cachedPath;
-  }
-
-  debugLog("no binary found in known locations");
-  return null;
-}
 
 // Cached resolved path
 let resolvedCliPath: string | null = null;
@@ -43,21 +32,12 @@ export async function getCommentCheckerPath(): Promise<string | null> {
 
   const attempt = (async (): Promise<string | null> => {
     try {
-      const syncPath = findCommentCheckerPathSync();
-      if (syncPath && existsSync(syncPath)) {
-        resolvedCliPath = syncPath;
+      const binaryPath = await ensureCommentCheckerBinary();
+      if (binaryPath) {
+        resolvedCliPath = binaryPath;
         lastFailureAt = 0;
-        debugLog("using sync-resolved path:", syncPath);
-        return syncPath;
-      }
-
-      debugLog("triggering lazy download...");
-      const downloadedPath = await ensureCommentCheckerBinary();
-      if (downloadedPath) {
-        resolvedCliPath = downloadedPath;
-        lastFailureAt = 0;
-        debugLog("using downloaded path:", downloadedPath);
-        return downloadedPath;
+        debugLog("using binary:", binaryPath);
+        return binaryPath;
       }
 
       lastFailureAt = Date.now();
@@ -82,24 +62,15 @@ export async function getCommentCheckerPath(): Promise<string | null> {
   return attempt;
 }
 
-/**
- * Synchronously get comment-checker path (no download).
- * Returns cached path or searches known locations.
- */
-export function getCommentCheckerPathSync(): string | null {
-  return resolvedCliPath ?? findCommentCheckerPathSync();
-}
-
-export interface HookInput {
-  tool_name: string;
-  tool_input: {
-    file_path?: string;
-    content?: string;
-    old_string?: string;
-    new_string?: string;
-    edits?: Array<{ old_string: string; new_string: string }>;
-  };
-}
+type HookInput =
+  | {
+      tool_name: "Edit";
+      tool_input: { file_path: string; old_string: string; new_string: string };
+    }
+  | {
+      tool_name: "Write";
+      tool_input: { file_path: string; content: string };
+    };
 
 export interface CheckResult {
   hasComments: boolean;
@@ -111,24 +82,11 @@ export interface CheckResult {
 const CHECK_TIMEOUT_MS = 30_000;
 const KILL_GRACE_MS = 1_000;
 
-/**
- * Run comment-checker CLI with given input.
- * @param input Hook input to check
- * @param cliPath Optional explicit path to CLI binary
- * @param customPrompt Optional custom prompt to replace default warning message
- */
 export async function runCommentChecker(
   input: HookInput,
-  cliPath?: string,
+  binaryPath: string,
   customPrompt?: string,
 ): Promise<CheckResult> {
-  const binaryPath = cliPath ?? resolvedCliPath ?? getCommentCheckerPathSync();
-
-  if (!binaryPath) {
-    debugLog("comment-checker binary not found");
-    return { hasComments: false, message: "", error: "comment-checker binary not found" };
-  }
-
   if (!existsSync(binaryPath)) {
     debugLog("comment-checker binary does not exist:", binaryPath);
     if (resolvedCliPath === binaryPath) resolvedCliPath = null;

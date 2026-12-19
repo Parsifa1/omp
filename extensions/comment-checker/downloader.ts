@@ -17,7 +17,7 @@ const debugLog = createDebugLog("downloader");
 const REPO = "code-yeongyu/go-claude-code-comment-checker";
 
 /** Binary release pinned by this extension. Bump together with the release it tracks. */
-export const COMMENT_CHECKER_VERSION = "0.8.0";
+const COMMENT_CHECKER_VERSION = "0.8.0";
 
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 const CHECKSUM_TIMEOUT_MS = 30_000;
@@ -39,7 +39,7 @@ const PLATFORM_MAP: Record<string, PlatformInfo> = {
 /**
  * Get the cache directory for oh-my-pi binaries.
  */
-export function getCacheDir(): string {
+function getCacheDir(): string {
   if (process.platform === "win32") {
     const localAppData = process.env.LOCALAPPDATA || process.env.APPDATA;
     const base = localAppData || join(homedir(), "AppData", "Local");
@@ -49,28 +49,6 @@ export function getCacheDir(): string {
   const xdgCache = process.env.XDG_CACHE_HOME;
   const base = xdgCache || join(homedir(), ".cache");
   return join(base, "omp", "bin");
-}
-
-/**
- * Versioned cache directory so stale binaries are never reused across upgrades.
- */
-function getVersionDir(): string {
-  return join(getCacheDir(), `comment-checker-v${COMMENT_CHECKER_VERSION}`);
-}
-
-/**
- * Get the binary name based on platform.
- */
-export function getBinaryName(): string {
-  return process.platform === "win32" ? "comment-checker.exe" : "comment-checker";
-}
-
-/**
- * Get the cached binary path if it exists.
- */
-export function getCachedBinaryPath(): string | null {
-  const binaryPath = join(getVersionDir(), getBinaryName());
-  return existsSync(binaryPath) ? binaryPath : null;
 }
 
 /**
@@ -144,27 +122,29 @@ function ensureExecutable(filePath: string): void {
 }
 
 /**
- * Download the comment-checker binary from GitHub Releases.
+ * Reuse the cached comment-checker binary or download it from GitHub Releases.
  * Verifies the release checksum, extracts into a private staging directory,
  * and atomically installs the binary into the versioned cache path.
  * Returns the path to the downloaded binary, or null on failure.
  */
-export async function downloadCommentChecker(): Promise<string | null> {
+export async function ensureCommentCheckerBinary(): Promise<string | null> {
+  const version = COMMENT_CHECKER_VERSION;
+  const cacheDir = getCacheDir();
+  const versionDir = join(cacheDir, `comment-checker-v${version}`);
+  const binaryName = process.platform === "win32" ? "comment-checker.exe" : "comment-checker";
+  const binaryPath = join(versionDir, binaryName);
+  if (existsSync(binaryPath)) {
+    debugLog("Binary already cached at:", binaryPath);
+    return binaryPath;
+  }
+
   const platformKey = `${process.platform}-${process.arch}`;
   const platformInfo = PLATFORM_MAP[platformKey];
-
   if (!platformInfo) {
     debugLog(`Unsupported platform: ${platformKey}`);
     return null;
   }
 
-  const cachedPath = getCachedBinaryPath();
-  if (cachedPath) {
-    debugLog("Binary already cached at:", cachedPath);
-    return cachedPath;
-  }
-
-  const version = COMMENT_CHECKER_VERSION;
   const { os, arch, ext } = platformInfo;
   const assetName = `comment-checker_v${version}_${os}_${arch}.${ext}`;
   const downloadUrl = `https://github.com/${REPO}/releases/download/v${version}/${assetName}`;
@@ -173,7 +153,6 @@ export async function downloadCommentChecker(): Promise<string | null> {
 
   let stagingDir: string | null = null;
   try {
-    const cacheDir = getCacheDir();
     mkdirSync(cacheDir, { recursive: true });
     stagingDir = mkdtempSync(join(cacheDir, "comment-checker-tmp-"));
 
@@ -195,16 +174,13 @@ export async function downloadCommentChecker(): Promise<string | null> {
     debugLog("Extracting archive:", archivePath, "to", extractDir);
     await extractArchive(archivePath, extractDir);
 
-    const binaryName = getBinaryName();
     const extractedBinary = join(extractDir, binaryName);
     if (!existsSync(extractedBinary)) {
       throw new Error(`Archive did not contain expected binary: ${binaryName}`);
     }
     ensureExecutable(extractedBinary);
 
-    const versionDir = getVersionDir();
     mkdirSync(versionDir, { recursive: true });
-    const binaryPath = join(versionDir, binaryName);
     try {
       renameSync(extractedBinary, binaryPath);
     } catch (err) {
@@ -226,13 +202,4 @@ export async function downloadCommentChecker(): Promise<string | null> {
       }
     }
   }
-}
-
-/**
- * Ensure the comment-checker binary is available.
- * First checks cache, then downloads if needed.
- * Returns the binary path or null if unavailable.
- */
-export function ensureCommentCheckerBinary(): Promise<string | null> {
-  return downloadCommentChecker();
 }
