@@ -9,3 +9,8 @@ providers:
       type: openai-models-list
     compat:
       foldUserAfterToolResult: false
+    modelOverrides:
+      "*/gpt-6*":
+        remoteCompaction:
+          enabled: true
+          v2StreamingEnabled: true
